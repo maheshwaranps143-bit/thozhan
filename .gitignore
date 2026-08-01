@@ -1,0 +1,51 @@
+# Model weights — never commit these. The GGUF alone is ~5 GB.
+models/
+*.gguf
+*.ggml
+*.bin
+*.pth
+*.safetensors
+
+# Audio
+*.wav
+*.mp3
+*.flac
+*.ogg
+
+# 3D assets (placeholder avatar aside, GLBs are large and often licensed)
+web/assets/*.glb
+web/vendor/
+
+# Secrets and local config
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Latency logs and scratch output
+logs/
+*.jsonl
+out/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Thozhan — avatar</title>
+  <link rel="stylesheet" href="./style.css" />
+
+  <!--
+    TODO(offline): these are CDN URLs, which contradicts the whole point of this
+    project. Vendor three.js into web/vendor/ and point the import map at local
+    files before calling anything here "offline". Kept as a CDN import for now
+    so the page runs without a build step.
+  -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.169.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.169.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+
+  <div id="hud">
+    <div class="row">
+      <span id="status-dot" class="dot"></span>
+      <span id="status-text">disconnected</span>
+    </div>
+    <div class="row muted" id="caption"></div>
+    <div class="row muted" id="stats"></div>
+    <button id="start-audio" hidden>Enable audio</button>
+  </div>
+
+  <noscript>This page needs JavaScript and WebGL.</noscript>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

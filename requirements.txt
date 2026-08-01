@@ -1,0 +1,51 @@
+# Thozhan runtime dependencies.
+#
+# Versions are pinned loosely on purpose — this is a scaffold and the model
+# bindings in particular are still being evaluated. Pin hard before anyone
+# else has to reproduce a latency number.
+#
+# NOT INSTALLABLE AS ONE `pip install -r` ON EVERY MACHINE. llama-cpp-python
+# and coqui-tts both compile against a CUDA toolchain; see README.md for the
+# per-platform notes.
+
+# --- core -----------------------------------------------------------------
+numpy>=1.26,<2.0            # <2.0: coqui-tts and several audio deps still lag
+python-dotenv>=1.0
+websockets>=12.0
+
+# --- audio I/O ------------------------------------------------------------
+sounddevice>=0.4.6          # PortAudio bindings for mic capture and playback
+webrtcvad-wheels>=2.0.14    # prebuilt webrtcvad; the original needs a compiler
+soundfile>=0.12             # wav read/write for eval sets and speaker refs
+
+# --- speech to text -------------------------------------------------------
+# whisper.cpp bindings. Build with GGML_CUDA=1 for GPU decode:
+#   CMAKE_ARGS="-DGGML_CUDA=on" pip install pywhispercpp --no-cache-dir
+pywhispercpp>=1.2.0
+
+# --- language model -------------------------------------------------------
+# llama.cpp bindings. The PyPI wheel is CPU-only. For the 4070, install the
+# prebuilt CUDA wheel instead:
+#   pip install llama-cpp-python \
+#     --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu124
+llama-cpp-python>=0.3.0
+
+# --- text to speech -------------------------------------------------------
+# Maintained fork of Coqui TTS; the original `TTS` package is archived.
+# Pulls in torch — install the CUDA build of torch first if you want GPU.
+coqui-tts>=0.24.0
+
+# --- viseme extraction ----------------------------------------------------
+# Forced alignment is undecided. Candidates, none currently required:
+#   montreal-forced-aligner  # has a Tamil acoustic model, heavy, conda-only
+#   whisperx                 # lighter, English-centric phoneme models
+# See thozhan/visemes.py.
+
+# --- transliteration ------------------------------------------------------
+# For Tanglish normalisation. Also undecided — see thozhan/stt.py.
+# aksharamukha>=2.1
+# indic-transliteration>=2.3
+
+# --- development ----------------------------------------------------------
+pytest>=8.0
+pytest-asyncio>=0.23

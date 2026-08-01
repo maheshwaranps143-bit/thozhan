@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "thozhan"
+version = "0.0.1"
+description = "Self-hosted, offline Tanglish voice assistant with a lip-synced avatar"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+# Runtime dependencies live in requirements.txt, not here. The model bindings
+# need per-platform install flags (CUDA wheels, CMAKE_ARGS) that a dependency
+# list cannot express, so `pip install .` would give a misleadingly broken
+# install. See README.md.
+dependencies = []
+
+[project.scripts]
+thozhan = "thozhan.pipeline:main"
+
+[tool.setuptools.packages.find]
+include = ["thozhan*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "strict"
+filterwarnings = ["error::DeprecationWarning:thozhan.*"]
+
+[tool.ruff]
+line-length = 90
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "D"]
+ignore = [
+    "D203",  # conflicts with D211
+    "D213",  # conflicts with D212
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+# The model bindings ship no stubs.
+[[tool.mypy.overrides]]
+module = ["llama_cpp.*", "pywhispercpp.*", "TTS.*", "sounddevice.*", "webrtcvad.*"]
+ignore_missing_imports = true
