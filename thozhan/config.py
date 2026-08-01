@@ -78,6 +78,29 @@ def _env_path(env: Mapping[str, str], key: str, default: str) -> Path:
     return raw if raw.is_absolute() else (PROJECT_ROOT / raw).resolve()
 
 
+def _env_choice(
+    env: Mapping[str, str], key: str, default: str, allowed: tuple[str, ...]
+) -> Any:
+    """Read one of a fixed set of string values.
+
+    Args:
+        env: Environment mapping.
+        key: Variable name.
+        default: Value when unset.
+        allowed: Permitted values.
+
+    Returns:
+        The chosen value.
+
+    Raises:
+        ConfigError: When the value is not in ``allowed``.
+    """
+    value = _env_str(env, key, default)
+    if value not in allowed:
+        raise ConfigError(f"{key} must be one of {list(allowed)}, got {value!r}")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class STTConfig:
     """Whisper.cpp settings.
@@ -195,6 +218,140 @@ class ServerConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class StreamingConfig:
+    """Streaming transcription settings.
+
+    Attributes:
+        enabled: Whether to decode continuously during speech instead of once
+            at the end. Costs redundant GPU work; buys most of the STT latency.
+        agreement_n: How many consecutive hypotheses must agree before a word is
+            committed. See :class:`thozhan.streaming.LocalAgreementPolicy`.
+        min_decode_s: Minimum audio to accumulate between decoder runs.
+        keep_context_s: Audio retained behind the commit point when trimming.
+        timing_tolerance_s: Start-time slack when comparing hypotheses.
+    """
+
+    enabled: bool = True
+    agreement_n: int = 2
+    min_decode_s: float = 0.8
+    keep_context_s: float = 1.5
+    timing_tolerance_s: float = 0.25
+
+
+@dataclass(frozen=True, slots=True)
+class TurnDetectConfig:
+    """Endpointing settings.
+
+    Attributes:
+        mode: ``silence`` for the fixed-timer baseline, ``heuristic`` for the
+            Tanglish-aware scorer, ``model`` for a trained classifier.
+        threshold: Completion probability at which the turn ends.
+        min_silence_ms: Floor below which no turn ends, whatever the words say.
+        max_silence_ms: Ceiling above which every turn ends.
+        model_path: ONNX classifier, for ``mode="model"``.
+    """
+
+    mode: Literal["silence", "heuristic", "model"] = "heuristic"
+    threshold: float = 0.5
+    min_silence_ms: float = 120.0
+    max_silence_ms: float = 900.0
+    model_path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CodeMixConfig:
+    """Code-mix measurement and control.
+
+    Attributes:
+        control_enabled: Whether to apply logit biasing during generation.
+        target_tamil_ratio: Desired Tamil share of language-tagged tokens.
+        gain: Proportional gain of the controller.
+        max_bias: Clamp on the logit bias.
+        log_profile: Whether to record the CMI of every reply. Cheap, and the
+            only way to notice the model drifting to English over a session.
+    """
+
+    control_enabled: bool = False
+    target_tamil_ratio: float = 0.65
+    gain: float = 4.0
+    max_bias: float = 2.5
+    log_profile: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class SpeculativeConfig:
+    """Speculative execution settings.
+
+    Attributes:
+        prefill_enabled: Start prefilling the LLM prompt on a partial transcript
+            before the user finishes, discarding if the transcript revises.
+            Trades idle GPU time for latency.
+        prefill_min_words: Committed words required before speculating. Too few
+            and every turn wastes a prefill on a revision.
+        draft_model_path: Small model for speculative decoding, e.g. Llama 3.2
+            1B against the 8B target.
+        draft_tokens: Tokens the draft model proposes per verification step.
+    """
+
+    prefill_enabled: bool = False
+    prefill_min_words: int = 4
+    draft_model_path: Path | None = None
+    draft_tokens: int = 5
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryConfig:
+    """Persistent memory settings.
+
+    Attributes:
+        enabled: Whether to remember anything across sessions.
+        path: SQLite database file.
+        context_chars: Budget for the memory block injected into the prompt.
+        prune_after_days: Age at which episodes are deleted. Facts are kept.
+    """
+
+    enabled: bool = False
+    path: Path = PROJECT_ROOT / "data" / "memory.db"
+    context_chars: int = 800
+    prune_after_days: float = 365.0
+
+
+@dataclass(frozen=True, slots=True)
+class ToolsConfig:
+    """Tool calling settings.
+
+    Attributes:
+        enabled: Whether the model may call tools at all.
+        max_risk: Highest risk level permitted — 0 read-only, 1 guarded,
+            2 dangerous. See :class:`thozhan.tools.Risk`.
+        allowlist_path: File of permitted tool names, one per line.
+    """
+
+    enabled: bool = False
+    max_risk: int = 0
+    allowlist_path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BargeInConfig:
+    """Interruption handling.
+
+    Attributes:
+        enabled: Whether the user may interrupt a reply. Requires either
+            headphones or working echo cancellation — on open speakers without
+            AEC the assistant interrupts itself.
+        echo_cancellation: ``none`` or ``speex``.
+        min_speech_ms: Sustained speech required to count as an interruption.
+        energy_ratio: How much louder than playback the microphone must be.
+    """
+
+    enabled: bool = False
+    echo_cancellation: Literal["none", "speex"] = "none"
+    min_speech_ms: float = 320.0
+    energy_ratio: float = 2.0
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     """Top-level configuration object passed to every stage."""
 
@@ -203,6 +360,13 @@ class Config:
     tts: TTSConfig
     audio: AudioConfig = field(default_factory=AudioConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
+    streaming: StreamingConfig = field(default_factory=StreamingConfig)
+    turn_detect: TurnDetectConfig = field(default_factory=TurnDetectConfig)
+    codemix: CodeMixConfig = field(default_factory=CodeMixConfig)
+    speculative: SpeculativeConfig = field(default_factory=SpeculativeConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
+    tools: ToolsConfig = field(default_factory=ToolsConfig)
+    barge_in: BargeInConfig = field(default_factory=BargeInConfig)
     device: Device = "auto"
     log_level: str = "INFO"
     latency_log_path: Path | None = None
@@ -289,6 +453,66 @@ class Config:
                 port=_env_int(env, "WS_PORT", 8765),
                 send_audio=_env_bool(env, "WS_SEND_AUDIO", True),
             ),
+            streaming=StreamingConfig(
+                enabled=_env_bool(env, "STREAMING_ENABLED", True),
+                agreement_n=_env_int(env, "STREAMING_AGREEMENT_N", 2),
+                min_decode_s=_env_float(env, "STREAMING_MIN_DECODE_S", 0.8),
+                keep_context_s=_env_float(env, "STREAMING_KEEP_CONTEXT_S", 1.5),
+                timing_tolerance_s=_env_float(env, "STREAMING_TIMING_TOLERANCE_S", 0.25),
+            ),
+            turn_detect=TurnDetectConfig(
+                mode=_env_choice(
+                    env, "TURN_DETECT_MODE", "heuristic", ("silence", "heuristic", "model")
+                ),
+                threshold=_env_float(env, "TURN_DETECT_THRESHOLD", 0.5),
+                min_silence_ms=_env_float(env, "TURN_DETECT_MIN_SILENCE_MS", 120.0),
+                max_silence_ms=_env_float(env, "TURN_DETECT_MAX_SILENCE_MS", 900.0),
+                model_path=(
+                    _env_path(env, "TURN_DETECT_MODEL", "models/turn/smart_turn_v2.onnx")
+                    if _env_str(env, "TURN_DETECT_MODE", "heuristic") == "model"
+                    else None
+                ),
+            ),
+            codemix=CodeMixConfig(
+                control_enabled=_env_bool(env, "CODEMIX_CONTROL", False),
+                target_tamil_ratio=_env_float(env, "CODEMIX_TARGET_TAMIL_RATIO", 0.65),
+                gain=_env_float(env, "CODEMIX_GAIN", 4.0),
+                max_bias=_env_float(env, "CODEMIX_MAX_BIAS", 2.5),
+                log_profile=_env_bool(env, "CODEMIX_LOG_PROFILE", True),
+            ),
+            speculative=SpeculativeConfig(
+                prefill_enabled=_env_bool(env, "SPECULATIVE_PREFILL", False),
+                prefill_min_words=_env_int(env, "SPECULATIVE_PREFILL_MIN_WORDS", 4),
+                draft_model_path=(
+                    _env_path(env, "LLAMA_DRAFT_MODEL_PATH", "")
+                    if _env_str(env, "LLAMA_DRAFT_MODEL_PATH", "")
+                    else None
+                ),
+                draft_tokens=_env_int(env, "LLAMA_DRAFT_TOKENS", 5),
+            ),
+            memory=MemoryConfig(
+                enabled=_env_bool(env, "MEMORY_ENABLED", False),
+                path=_env_path(env, "MEMORY_PATH", "data/memory.db"),
+                context_chars=_env_int(env, "MEMORY_CONTEXT_CHARS", 800),
+                prune_after_days=_env_float(env, "MEMORY_PRUNE_AFTER_DAYS", 365.0),
+            ),
+            tools=ToolsConfig(
+                enabled=_env_bool(env, "TOOLS_ENABLED", False),
+                max_risk=_env_int(env, "TOOLS_MAX_RISK", 0),
+                allowlist_path=(
+                    _env_path(env, "TOOLS_ALLOWLIST", "")
+                    if _env_str(env, "TOOLS_ALLOWLIST", "")
+                    else None
+                ),
+            ),
+            barge_in=BargeInConfig(
+                enabled=_env_bool(env, "BARGE_IN_ENABLED", False),
+                echo_cancellation=_env_choice(
+                    env, "ECHO_CANCELLATION", "none", ("none", "speex")
+                ),
+                min_speech_ms=_env_float(env, "BARGE_IN_MIN_SPEECH_MS", 320.0),
+                energy_ratio=_env_float(env, "BARGE_IN_ENERGY_RATIO", 2.0),
+            ),
             device=device,  # type: ignore[arg-type]
             log_level=_env_str(env, "THOZHAN_LOG_LEVEL", "INFO").upper(),
             latency_log_path=Path(latency_log) if latency_log else None,
@@ -314,6 +538,38 @@ class Config:
             raise ConfigError(
                 "WHISPER_TRANSLATE=true collapses Tanglish into English and "
                 "defeats the purpose of this project"
+            )
+        if self.streaming.agreement_n < 2:
+            raise ConfigError(
+                f"STREAMING_AGREEMENT_N must be at least 2; {self.streaming.agreement_n} "
+                "commits every hypothesis immediately, which is batch decoding"
+            )
+        if not 0.0 <= self.codemix.target_tamil_ratio <= 1.0:
+            raise ConfigError(
+                f"CODEMIX_TARGET_TAMIL_RATIO must be in [0, 1], "
+                f"got {self.codemix.target_tamil_ratio}"
+            )
+        if not 0.0 < self.turn_detect.threshold < 1.0:
+            raise ConfigError(
+                f"TURN_DETECT_THRESHOLD must be strictly between 0 and 1, "
+                f"got {self.turn_detect.threshold}"
+            )
+        if self.turn_detect.min_silence_ms >= self.turn_detect.max_silence_ms:
+            raise ConfigError(
+                "TURN_DETECT_MIN_SILENCE_MS must be below TURN_DETECT_MAX_SILENCE_MS"
+            )
+        if not 0 <= self.tools.max_risk <= 2:
+            raise ConfigError(f"TOOLS_MAX_RISK must be 0-2, got {self.tools.max_risk}")
+        if self.barge_in.enabled and self.barge_in.echo_cancellation == "none":
+            # Not fatal — headphones make this correct — but silently shipping a
+            # feedback loop is worse than a warning nobody reads.
+            import warnings
+
+            warnings.warn(
+                "BARGE_IN_ENABLED=true with ECHO_CANCELLATION=none. This is only "
+                "safe on headphones; on open speakers the assistant will hear "
+                "itself and interrupt its own reply.",
+                stacklevel=2,
             )
 
     def validate_paths(self) -> None:

@@ -20,8 +20,10 @@ import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Literal
+from pathlib import Path
+from typing import Callable, Literal
 
+from thozhan.codemix import LogitBiasController
 from thozhan.config import LLMConfig
 from thozhan.stt import Transcript
 
@@ -175,17 +177,37 @@ class LlamaCppLLM(LanguageModel):
     generator, hence the plumbing in :meth:`stream`.
     """
 
-    def __init__(self, config: LLMConfig, device: str = "cuda") -> None:
+    def __init__(
+        self,
+        config: LLMConfig,
+        device: str = "cuda",
+        draft_model_path: "Path | None" = None,
+        draft_tokens: int = 5,
+        codemix: "LogitBiasController | None" = None,
+    ) -> None:
         """Configure the backend. Weights are loaded by :meth:`load`.
 
         Args:
             config: Model path and sampling settings.
             device: ``"cuda"`` or ``"cpu"``. On ``"cpu"``, ``n_gpu_layers`` is
                 forced to 0 regardless of config.
+            draft_model_path: Small model for speculative decoding — Llama 3.2
+                1B against the 8B target gives 2-3x on accepted tokens. None
+                disables it.
+            draft_tokens: Tokens the draft proposes per verification step. Too
+                many wastes work on rejections; 4-6 is the usual sweet spot.
+            codemix: Controller for decode-time code-mix steering. None disables
+                it, which is the default — biasing logits degrades fluency and
+                should be switched on deliberately.
         """
         self.config = config
         self.device = device
+        self.draft_model_path = draft_model_path
+        self.draft_tokens = draft_tokens
+        self.codemix = codemix
         self._llm: object | None = None
+        self._draft: object | None = None
+        self._token_sets: object | None = None
 
     def load(self) -> None:
         """Load the GGUF and offload layers to the GPU.
@@ -199,9 +221,43 @@ class LlamaCppLLM(LanguageModel):
         #     n_gpu_layers=0 if self.device == "cpu" else self.config.n_gpu_layers,
         #     verbose=False,
         # )
+        # TODO: speculative decoding. llama-cpp-python exposes it via
+        # draft_model=LlamaPromptLookupDecoding(...) or a second Llama instance;
+        # the CLI equivalent is --model-draft. Note the draft model costs VRAM
+        # too — budget it in thozhan.residency before enabling.
+        # TODO: when self.codemix is set, build LanguageTokenSets once here by
+        # scanning the vocab. It is a few seconds of startup cost for something
+        # that must not happen per-token.
         # TODO: run a one-token warmup generation here. The first call after
         # load pays CUDA graph capture cost and skews the first latency sample.
         raise NotImplementedError("llama.cpp model loading is not implemented yet")
+
+    async def prefill(self, conversation: Conversation) -> None:
+        """Evaluate the prompt without generating, warming the KV cache.
+
+        This is what makes speculative prefill work. Called on a partial
+        transcript while the user is still speaking, it pays the prompt-eval
+        cost early; if the transcript then revises, the work is discarded and
+        only idle GPU time was lost.
+
+        The saving is real but bounded — prompt eval for a short conversation is
+        100-200 ms, so this is worth doing only once the cheaper wins
+        (endpointing, streaming STT) are already in place.
+
+        Args:
+            conversation: History to evaluate, including the speculative user
+                turn.
+
+        Raises:
+            NotImplementedError: Always, for now.
+        """
+        # TODO: llama.cpp reuses the KV cache across calls when the prompt
+        # shares a prefix, so "prefill" is really "run eval and let the cache
+        # keep the result". Call self._llm.eval(tokens) on a worker thread.
+        # TODO: measure the discard rate before believing this helps. If
+        # transcripts revise more than ~30% of the time the wasted prefill
+        # contends with the TTS stage for GPU and the net effect is negative.
+        raise NotImplementedError("Speculative prefill is not implemented yet")
 
     async def stream(self, conversation: Conversation) -> AsyncIterator[str]:
         """Stream a reply token by token.
@@ -313,6 +369,127 @@ async def sentence_chunks(
                 yield chunk
     if buffer.strip():
         yield buffer.strip()
+
+
+CLAUSE_END = frozenset(",;:—")
+"""Characters that close a clause but not a sentence."""
+
+CLAUSE_CONJUNCTIONS: frozenset[str] = frozenset(
+    {
+        # Romanised Tamil connectives that begin a new clause.
+        "aana", "aanaa", "apram", "appuram", "adhanaala", "athanala",
+        "illana", "pinna", "innum", "adhukkaaga",
+        # English equivalents that survive in Tanglish.
+        "but", "and", "so", "because", "then", "however",
+    }
+)
+"""Words that reliably start a new clause, used as split points when no
+punctuation is available. LLM output frequently lacks commas even where a
+speaker would pause."""
+
+
+def split_clauses(text: str, min_chars: int = 24) -> Iterator[str]:
+    """Split text at clause boundaries, not just sentence boundaries.
+
+    Starting synthesis at the first clause rather than the first sentence is
+    worth roughly 200-400 ms of time-to-first-audio on a typical reply, because
+    the first clause is usually finished long before the full stop arrives.
+
+    The cost is prosody. XTTS renders each chunk independently, so splitting
+    mid-sentence flattens the intonation contour across the break. ``min_chars``
+    is set higher than the sentence splitter's for exactly this reason —
+    fragments shorter than a phrase sound worse than the latency is worth.
+
+    Args:
+        text: Text to split.
+        min_chars: Minimum chunk length. Below this, chunks merge forward.
+
+    Yields:
+        Clause-sized chunks, in order.
+    """
+    buffer: list[str] = []
+    words = text.split(" ")
+
+    for index, word in enumerate(words):
+        buffer.append(word)
+        chunk = " ".join(buffer).strip()
+
+        if len(chunk) < min_chars:
+            continue
+
+        ends_sentence = chunk and chunk[-1] in SENTENCE_END
+        ends_clause = chunk and chunk[-1] in CLAUSE_END
+        next_starts_clause = (
+            index + 1 < len(words)
+            and words[index + 1].strip(".,!?").lower() in CLAUSE_CONJUNCTIONS
+        )
+
+        if ends_sentence or ends_clause or next_starts_clause:
+            yield chunk
+            buffer = []
+
+    tail = " ".join(buffer).strip()
+    if tail:
+        yield tail
+
+
+async def clause_chunks(
+    tokens: AsyncIterator[str], min_chars: int = 24
+) -> AsyncIterator[str]:
+    """Regroup a token stream into clauses rather than sentences.
+
+    Drop-in replacement for :func:`sentence_chunks` when time-to-first-audio
+    matters more than prosody. Both are provided so the trade-off can be
+    measured rather than argued about.
+
+    Args:
+        tokens: Token stream from :meth:`LanguageModel.stream`.
+        min_chars: Minimum chunk length.
+
+    Yields:
+        Clause-sized chunks, in order.
+    """
+    buffer = ""
+
+    async for token in tokens:
+        buffer += token
+        if not any(c in SENTENCE_END or c in CLAUSE_END for c in token):
+            continue
+
+        emitted = list(split_clauses(buffer, min_chars=min_chars))
+        if emitted and not buffer.rstrip().endswith(
+            tuple(SENTENCE_END | CLAUSE_END)
+        ):
+            # Hold the trailing fragment; it may still grow.
+            buffer = emitted.pop()
+        else:
+            buffer = ""
+        for chunk in emitted:
+            yield chunk
+
+    if buffer.strip():
+        yield buffer.strip()
+
+
+def chunker(
+    mode: str = "sentence",
+) -> "Callable[[AsyncIterator[str]], AsyncIterator[str]]":
+    """Pick a chunking strategy by name.
+
+    Args:
+        mode: ``"sentence"`` or ``"clause"``.
+
+    Returns:
+        The corresponding async generator function.
+
+    Raises:
+        ValueError: On an unknown mode.
+    """
+    if mode == "sentence":
+        return sentence_chunks
+    if mode == "clause":
+        return clause_chunks
+    raise ValueError(f"unknown chunk mode {mode!r}; expected 'sentence' or 'clause'")
 
 
 def build_conversation(

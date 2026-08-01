@@ -1,18 +1,29 @@
 /**
  * Thozhan avatar viewer.
  *
- * Loads a GLB head, connects to the Python pipeline's websocket, and applies
- * incoming viseme weights to the mesh's morph targets in the render loop.
+ * Loads a GLB head, connects to the Python pipeline's websocket, and drives the
+ * face from two independent sources:
  *
- * The clock matters. Viseme frames carry timestamps relative to the start of a
- * reply, and they only look right if they are played against the *audio*
- * clock rather than the render clock — requestAnimationFrame drifts, and
- * AudioContext.currentTime does not. When the server is not sending audio
- * (WS_SEND_AUDIO=false) we fall back to a performance.now() clock, which is
- * good enough for eyeballing but will drift against host-side playback.
+ *   1. Speech — viseme or ARKit blendshape weights streamed from the pipeline,
+ *      played against the audio clock.
+ *   2. Life — blinking, saccades, breathing, head motion and micro-expressions,
+ *      generated here, procedurally, all the time.
  *
- * Everything here is real and runnable. What it needs on the other end — a
- * server actually sending frames — is not implemented yet; see
+ * The second one matters more than it sounds. A face that only moves its mouth
+ * reads as a corpse being puppeted, and no amount of lip-sync accuracy fixes
+ * that. Blinks and saccades are cheap and do more for perceived quality than
+ * anything upstream of them.
+ *
+ * The two layers combine by per-shape maximum rather than sum, so a smile and
+ * an open jaw coexist instead of cancelling or clipping.
+ *
+ * Clocking: viseme frames carry timestamps relative to the start of a reply, and
+ * they only look right played against the *audio* clock. requestAnimationFrame
+ * drifts; AudioContext.currentTime does not. When the server sends no audio we
+ * fall back to performance.now(), which is fine for eyeballing and will drift
+ * against host-side playback.
+ *
+ * Everything here is real and runnable. The server that feeds it is not — see
  * thozhan/visemes.py.
  */
 
@@ -23,17 +34,46 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 const CONFIG = {
   // TODO: read these from a query string so one page can point at a remote host.
   wsUrl: `ws://${location.hostname || '127.0.0.1'}:8765`,
-  // TODO: drop a real head here. Ready Player Me exports include the
-  // `viseme_*` morph targets this expects; anything else needs
-  // MORPH_TARGET_NAMES in thozhan/visemes.py changed to match.
+  // TODO: drop a real head here. Ready Player Me exports include both the
+  // `viseme_*` and ARKit `mouthOpen`-style morph targets this expects.
   glbUrl: './assets/avatar.glb',
   reconnectDelayMs: 2000,
-  // Audio is scheduled this far ahead of the current time, to absorb jitter in
-  // websocket delivery. Raise it if playback crackles; it costs latency 1:1.
+  // Audio is scheduled this far ahead to absorb websocket jitter. Raise it if
+  // playback crackles; it costs latency 1:1.
   schedulePadMs: 120,
-  // How fast weights chase their target. 1.0 is an instant snap and looks
-  // twitchy; lower is smoother but smears fast consonants.
-  smoothing: 0.35,
+  // Speech weights chase their target at this rate. Asymmetric: mouths open
+  // faster than they close, and a symmetric filter either mushes stops or makes
+  // the jaw chatter.
+  attack: 0.55,
+  release: 0.28,
+};
+
+const IDLE = {
+  // Humans blink 15-20 times a minute at rest, more when talking.
+  blinkIntervalMs: [2200, 6500],
+  blinkDurationMs: 110,
+  doubleBlinkChance: 0.15,
+  // Saccades: the eyes never hold perfectly still.
+  saccadeIntervalMs: [420, 2400],
+  saccadeAmplitude: 0.32,
+  saccadeDurationMs: 60,
+  // Breathing, as a slow vertical drift.
+  breathPeriodMs: 4200,
+  breathAmplitude: 0.004,
+  // Head sway: three incommensurate sines per axis, so it never visibly loops.
+  headSwayAmplitude: 0.035,
+  // Brow micro-movement while speaking.
+  browActivity: 0.12,
+};
+
+const EMOTIONS = {
+  // Overlaid on top of speech. Kept subtle — a permanent grin is worse than a
+  // neutral face.
+  neutral: {},
+  happy: { mouthSmileLeft: 0.35, mouthSmileRight: 0.35, cheekSquintLeft: 0.2, cheekSquintRight: 0.2 },
+  thinking: { browInnerUp: 0.3, eyeSquintLeft: 0.15, eyeSquintRight: 0.15, mouthPucker: 0.1 },
+  concerned: { browInnerUp: 0.45, browDownLeft: 0.2, browDownRight: 0.2, mouthFrownLeft: 0.2, mouthFrownRight: 0.2 },
+  surprised: { browOuterUpLeft: 0.5, browOuterUpRight: 0.5, browInnerUp: 0.4, eyeWideLeft: 0.35, eyeWideRight: 0.35 },
 };
 
 const ui = {
@@ -82,35 +122,49 @@ function resize() {
 // Avatar
 // ---------------------------------------------------------------------------
 
-/** Meshes that carry viseme morph targets, plus their name→index maps. */
-const morphTargets = [];
+/** Meshes carrying morph targets we can drive. */
+const morphMeshes = [];
+/** The node we apply head motion and breathing to. */
+let headRoot = null;
 /** Fallback primitive, used when no GLB is present. */
 let placeholder = null;
 
-/** Current and target weight per morph target name. */
-const weights = new Map();
+/** Speech-driven weights, by morph target name. */
+const speechWeights = new Map();
+/** Target the speech layer is chasing. */
+let speechTargets = new Map();
+/** Procedural life layer, rebuilt every frame. */
+const idleWeights = new Map();
 
 function registerMorphTargets(root) {
   root.traverse((node) => {
     if (!node.isMesh || !node.morphTargetDictionary) return;
-    const hasVisemes = Object.keys(node.morphTargetDictionary).some((n) =>
-      n.startsWith('viseme_'),
-    );
-    if (hasVisemes) morphTargets.push(node);
+    morphMeshes.push(node);
+    if (!headRoot) headRoot = node.parent || node;
   });
 
-  if (morphTargets.length === 0) {
+  const names = new Set();
+  for (const mesh of morphMeshes) {
+    for (const name of Object.keys(mesh.morphTargetDictionary)) names.add(name);
+  }
+
+  const hasVisemes = [...names].some((n) => n.startsWith('viseme_'));
+  const hasArkit = names.has('jawOpen') || names.has('eyeBlinkLeft');
+
+  if (!hasVisemes && !hasArkit) {
     console.warn(
-      'GLB loaded but no mesh exposes viseme_* morph targets. Either the ' +
-        'avatar is not rigged for visemes, or the naming differs — see ' +
-        'MORPH_TARGET_NAMES in thozhan/visemes.py.',
+      `GLB has ${names.size} morph targets but none look like visemes or ARKit ` +
+        'blendshapes. Either the avatar is not rigged for speech, or the naming ' +
+        'differs — see MORPH_TARGET_NAMES in thozhan/visemes.py and ' +
+        'ARKIT_BLENDSHAPES in thozhan/blendshapes.py.',
     );
   }
+  console.info(`morph targets: ${names.size} (visemes=${hasVisemes}, arkit=${hasArkit})`);
 }
 
 function addPlaceholder() {
-  // Not an avatar. A box whose scale tracks the non-silence weight, so the
-  // websocket → morph-weight path can be verified before a real GLB exists.
+  // Not an avatar. A sphere with a box for a jaw, so the whole path from
+  // websocket to morph weight can be verified before a real GLB exists.
   const group = new THREE.Group();
   const head = new THREE.Mesh(
     new THREE.SphereGeometry(0.11, 32, 24),
@@ -121,11 +175,21 @@ function addPlaceholder() {
     new THREE.MeshStandardMaterial({ color: 0x1a202c }),
   );
   jaw.position.set(0, -0.045, 0.1);
-  group.add(head, jaw);
+
+  const eyeGeometry = new THREE.SphereGeometry(0.014, 16, 12);
+  const eyeMaterial = new THREE.MeshStandardMaterial({ color: 0xf0f0f0 });
+  const eyeLeft = new THREE.Mesh(eyeGeometry, eyeMaterial);
+  const eyeRight = new THREE.Mesh(eyeGeometry, eyeMaterial);
+  eyeLeft.position.set(-0.035, 0.02, 0.098);
+  eyeRight.position.set(0.035, 0.02, 0.098);
+
+  group.add(head, jaw, eyeLeft, eyeRight);
   group.position.set(0, 1.6, 0);
   scene.add(group);
-  placeholder = jaw;
-  setStatus(false, 'placeholder mesh — drop a GLB at web/assets/avatar.glb');
+
+  headRoot = group;
+  placeholder = { jaw, eyeLeft, eyeRight, baseY: group.position.y };
+  console.info('no GLB found; using placeholder mesh');
 }
 
 new GLTFLoader().load(
@@ -143,16 +207,12 @@ new GLTFLoader().load(
 // ---------------------------------------------------------------------------
 
 let audioCtx = null;
-/** Audio-context time at which the current reply's audio starts. */
 let replyStartTime = 0;
-/** Next free slot in the audio schedule. */
 let nextPlayTime = 0;
-/** Whether the current reply is driven by the audio clock or the wall clock. */
 let audioDriven = false;
-/** performance.now() at reply_start, used when audio is not being streamed. */
 let replyStartWall = 0;
+let speaking = false;
 
-/** Pending viseme frames for the current reply, ordered by `t`. */
 let frames = [];
 let frameCursor = 0;
 
@@ -168,7 +228,6 @@ function replyElapsed() {
   return (performance.now() - replyStartWall) / 1000;
 }
 
-/** Decode base64 int16 PCM into a Web Audio buffer. */
 function pcmToAudioBuffer(base64, sampleRate) {
   const ctx = ensureAudioContext();
   const binary = atob(base64);
@@ -185,8 +244,8 @@ function pcmToAudioBuffer(base64, sampleRate) {
 function scheduleAudio(base64, sampleRate) {
   const ctx = ensureAudioContext();
   if (ctx.state === 'suspended') {
-    // Browsers block audio until a gesture. Show the button and keep the
-    // visemes running on the wall clock in the meantime.
+    // Browsers block audio until a gesture. Show the button and keep visemes
+    // running on the wall clock meanwhile.
     ui.enableAudio.hidden = false;
     return;
   }
@@ -195,7 +254,6 @@ function scheduleAudio(base64, sampleRate) {
   const startAt = Math.max(ctx.currentTime + CONFIG.schedulePadMs / 1000, nextPlayTime);
 
   if (!audioDriven) {
-    // First chunk of the reply: this is what the viseme timeline is anchored to.
     replyStartTime = startAt;
     audioDriven = true;
   }
@@ -213,6 +271,154 @@ ui.enableAudio.addEventListener('click', async () => {
 });
 
 // ---------------------------------------------------------------------------
+// Procedural life
+// ---------------------------------------------------------------------------
+
+const life = {
+  nextBlinkAt: 0,
+  blinkStartedAt: -1,
+  pendingDoubleBlink: false,
+  nextSaccadeAt: 0,
+  saccadeFrom: { x: 0, y: 0 },
+  saccadeTo: { x: 0, y: 0 },
+  saccadeStartedAt: -1,
+  gaze: { x: 0, y: 0 },
+  emotion: 'neutral',
+  emotionWeight: 0,
+};
+
+function randomBetween([low, high]) {
+  return low + Math.random() * (high - low);
+}
+
+/** Schedule the next blink. Faster while speaking — people blink more when talking. */
+function scheduleBlink(now) {
+  const [low, high] = IDLE.blinkIntervalMs;
+  const scale = speaking ? 0.7 : 1.0;
+  life.nextBlinkAt = now + randomBetween([low * scale, high * scale]);
+}
+
+function scheduleSaccade(now) {
+  life.nextSaccadeAt = now + randomBetween(IDLE.saccadeIntervalMs);
+}
+
+/** Blink amount in [0,1] — 0 open, 1 shut. Asymmetric: shuts fast, opens slower. */
+function blinkAmount(now) {
+  if (life.blinkStartedAt < 0) return 0;
+  const elapsed = now - life.blinkStartedAt;
+  const duration = IDLE.blinkDurationMs;
+
+  if (elapsed >= duration) {
+    life.blinkStartedAt = -1;
+    if (life.pendingDoubleBlink) {
+      life.pendingDoubleBlink = false;
+      life.blinkStartedAt = now + 40;
+    }
+    return 0;
+  }
+  if (elapsed < 0) return 0;
+
+  const phase = elapsed / duration;
+  // Close over the first 35%, open over the remaining 65%.
+  return phase < 0.35 ? phase / 0.35 : 1 - (phase - 0.35) / 0.65;
+}
+
+function updateGaze(now) {
+  if (now >= life.nextSaccadeAt && life.saccadeStartedAt < 0) {
+    life.saccadeFrom = { ...life.gaze };
+    life.saccadeTo = {
+      x: (Math.random() * 2 - 1) * IDLE.saccadeAmplitude,
+      y: (Math.random() * 2 - 1) * IDLE.saccadeAmplitude * 0.5,
+    };
+    life.saccadeStartedAt = now;
+    scheduleSaccade(now);
+  }
+
+  if (life.saccadeStartedAt >= 0) {
+    const phase = (now - life.saccadeStartedAt) / IDLE.saccadeDurationMs;
+    if (phase >= 1) {
+      life.gaze = { ...life.saccadeTo };
+      life.saccadeStartedAt = -1;
+    } else {
+      // Saccades are ballistic — near-linear, not eased.
+      life.gaze = {
+        x: life.saccadeFrom.x + (life.saccadeTo.x - life.saccadeFrom.x) * phase,
+        y: life.saccadeFrom.y + (life.saccadeTo.y - life.saccadeFrom.y) * phase,
+      };
+    }
+  }
+}
+
+/** Rebuild the idle layer for this frame. */
+function updateIdle(now) {
+  idleWeights.clear();
+
+  if (now >= life.nextBlinkAt && life.blinkStartedAt < 0) {
+    life.blinkStartedAt = now;
+    life.pendingDoubleBlink = Math.random() < IDLE.doubleBlinkChance;
+    scheduleBlink(now);
+  }
+
+  const blink = blinkAmount(now);
+  if (blink > 0) {
+    idleWeights.set('eyeBlinkLeft', blink);
+    idleWeights.set('eyeBlinkRight', blink);
+  }
+
+  updateGaze(now);
+  const { x, y } = life.gaze;
+  if (x > 0) {
+    idleWeights.set('eyeLookOutLeft', x);
+    idleWeights.set('eyeLookInRight', x);
+  } else if (x < 0) {
+    idleWeights.set('eyeLookInLeft', -x);
+    idleWeights.set('eyeLookOutRight', -x);
+  }
+  if (y > 0) {
+    idleWeights.set('eyeLookUpLeft', y);
+    idleWeights.set('eyeLookUpRight', y);
+  } else if (y < 0) {
+    idleWeights.set('eyeLookDownLeft', -y);
+    idleWeights.set('eyeLookDownRight', -y);
+  }
+
+  // Brow micro-movement while speaking. Real speech carries brow motion on
+  // stressed syllables; without it the upper face is dead.
+  if (speaking) {
+    const brow = (Math.sin(now / 640) * 0.5 + 0.5) * IDLE.browActivity;
+    idleWeights.set('browInnerUp', brow);
+  }
+
+  // Emotion overlay, eased in and out.
+  const emotion = EMOTIONS[life.emotion] || EMOTIONS.neutral;
+  const targetWeight = life.emotion === 'neutral' ? 0 : 1;
+  life.emotionWeight += (targetWeight - life.emotionWeight) * 0.04;
+  if (life.emotionWeight > 0.01) {
+    for (const [name, value] of Object.entries(emotion)) {
+      idleWeights.set(name, Math.max(idleWeights.get(name) ?? 0, value * life.emotionWeight));
+    }
+  }
+}
+
+/** Head sway and breathing, applied to the transform rather than morph targets. */
+function updateBody(now) {
+  if (!headRoot) return;
+
+  const t = now / 1000;
+  // Three incommensurate frequencies per axis, so the motion never visibly loops.
+  const yaw = (Math.sin(t * 0.31) + Math.sin(t * 0.53) * 0.6 + Math.sin(t * 0.87) * 0.3) / 1.9;
+  const pitch = (Math.sin(t * 0.27 + 1.7) + Math.sin(t * 0.61 + 0.4) * 0.5) / 1.5;
+  const roll = Math.sin(t * 0.19 + 2.9);
+
+  headRoot.rotation.y = yaw * IDLE.headSwayAmplitude;
+  headRoot.rotation.x = pitch * IDLE.headSwayAmplitude * 0.6;
+  headRoot.rotation.z = roll * IDLE.headSwayAmplitude * 0.35;
+
+  const baseY = placeholder ? placeholder.baseY : (headRoot.userData.baseY ??= headRoot.position.y);
+  headRoot.position.y = baseY + Math.sin((now / IDLE.breathPeriodMs) * Math.PI * 2) * IDLE.breathAmplitude;
+}
+
+// ---------------------------------------------------------------------------
 // Websocket
 // ---------------------------------------------------------------------------
 
@@ -227,18 +433,25 @@ function resetReply(text) {
   audioDriven = false;
   replyStartWall = performance.now();
   nextPlayTime = 0;
+  speaking = true;
   ui.caption.textContent = text || '';
+}
+
+function endReply() {
+  speaking = false;
+  speechTargets = new Map();
 }
 
 function handleMessage(msg) {
   switch (msg.type) {
     case 'reply_start':
       resetReply(msg.text);
+      life.emotion = 'thinking';
       break;
 
     case 'frames':
-      // Frames arrive per audio chunk and are already on a reply-relative
-      // timeline, so appending is enough — no re-sorting needed.
+      // Frames arrive per audio chunk on a reply-relative timeline, so
+      // appending is enough — no re-sorting needed.
       for (const f of msg.frames) frames.push(f);
       ui.stats.textContent = `${frames.length} frames buffered`;
       break;
@@ -247,7 +460,25 @@ function handleMessage(msg) {
       scheduleAudio(msg.pcm, msg.sample_rate);
       break;
 
+    case 'emotion':
+      life.emotion = msg.emotion in EMOTIONS ? msg.emotion : 'neutral';
+      break;
+
+    case 'reply_cancelled':
+      endReply();
+      ui.caption.textContent = '';
+      // Stop scheduled audio by rebuilding the context — individual sources
+      // cannot be un-scheduled once started.
+      if (audioCtx) {
+        audioCtx.close();
+        audioCtx = null;
+        nextPlayTime = 0;
+      }
+      break;
+
     case 'reply_end':
+      endReply();
+      life.emotion = 'neutral';
       break;
 
     default:
@@ -268,6 +499,7 @@ function connect() {
   });
   socket.addEventListener('close', () => {
     setStatus(false, 'disconnected — retrying');
+    endReply();
     setTimeout(connect, CONFIG.reconnectDelayMs);
   });
   socket.addEventListener('error', () => socket.close());
@@ -279,10 +511,7 @@ connect();
 // Render loop
 // ---------------------------------------------------------------------------
 
-/** Target weight per morph target name, chased by `applyWeights`. */
-let targets = new Map();
-
-/** Advance to the frame covering `t`, and set it as the weight target. */
+/** Advance to the frame covering `t` and set it as the speech target. */
 function advanceFrames(t) {
   let applied = null;
   while (frameCursor < frames.length && frames[frameCursor].t <= t) {
@@ -291,43 +520,64 @@ function advanceFrames(t) {
   }
   if (!applied) return;
 
-  // Frames omit zero weights to stay small, so anything the frame does not
-  // mention has to be explicitly driven back to zero.
+  // Frames omit zero weights to stay small, so anything not mentioned has to be
+  // explicitly driven back to zero.
   const next = new Map();
   for (const [name, w] of Object.entries(applied.w)) next.set(name, w);
-  for (const name of weights.keys()) if (!next.has(name)) next.set(name, 0);
-  targets = next;
+  for (const name of speechWeights.keys()) if (!next.has(name)) next.set(name, 0);
+  speechTargets = next;
 }
 
 function applyWeights() {
-  const k = CONFIG.smoothing;
-
-  for (const [name, target] of targets) {
-    const current = weights.get(name) ?? 0;
-    const value = current + (target - current) * k;
-    weights.set(name, value);
+  // Speech layer: asymmetric chase towards the target.
+  for (const [name, target] of speechTargets) {
+    const current = speechWeights.get(name) ?? 0;
+    const rate = target > current ? CONFIG.attack : CONFIG.release;
+    speechWeights.set(name, current + (target - current) * rate);
   }
 
-  for (const mesh of morphTargets) {
-    for (const [name, value] of weights) {
+  // Combine by per-shape maximum. Summing would let a smile plus an open jaw
+  // clip past 1.0 and tear the mesh.
+  const combined = new Map(idleWeights);
+  for (const [name, value] of speechWeights) {
+    combined.set(name, Math.max(combined.get(name) ?? 0, value));
+  }
+
+  for (const mesh of morphMeshes) {
+    for (const [name, value] of combined) {
       const idx = mesh.morphTargetDictionary[name];
-      if (idx !== undefined) mesh.morphTargetInfluences[idx] = value;
+      if (idx !== undefined) mesh.morphTargetInfluences[idx] = Math.min(1, value);
     }
   }
 
   if (placeholder) {
-    const openness = 1 - (weights.get('viseme_sil') ?? 1);
-    placeholder.scale.y = 1 + openness * 4;
+    const openness = Math.max(
+      combined.get('jawOpen') ?? 0,
+      1 - (speechWeights.get('viseme_sil') ?? 1),
+    );
+    placeholder.jaw.scale.y = 1 + Math.max(0, openness) * 4;
+
+    const blink = 1 - (combined.get('eyeBlinkLeft') ?? 0);
+    placeholder.eyeLeft.scale.y = Math.max(0.05, blink);
+    placeholder.eyeRight.scale.y = Math.max(0.05, blink);
+    placeholder.eyeLeft.position.x = -0.035 + life.gaze.x * 0.008;
+    placeholder.eyeRight.position.x = 0.035 + life.gaze.x * 0.008;
   }
 }
 
 function tick() {
   requestAnimationFrame(tick);
+  const now = performance.now();
+
   resize();
   if (frames.length) advanceFrames(replyElapsed());
+  updateIdle(now);
+  updateBody(now);
   applyWeights();
   controls.update();
   renderer.render(scene, camera);
 }
 
+scheduleBlink(performance.now());
+scheduleSaccade(performance.now());
 tick();

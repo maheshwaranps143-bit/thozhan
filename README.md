@@ -4,8 +4,10 @@ A self-hosted voice assistant that speaks Tanglish — Tamil-English code-mixed
 speech — and drives a lip-synced 3D avatar. Everything runs on your own
 machine. No cloud APIs, no telemetry, no account.
 
-**Status: scaffold. The pipeline stages are stubbed and nothing speaks yet.**
-See [Current status](#current-status) before you invest time in this.
+**Status: scaffold. The model calls are stubbed and nothing speaks yet.**
+The architecture, algorithms and instrumentation are written and tested; the
+four model backends are not. See [Current status](#current-status) before you
+invest time in this.
 
 ---
 
@@ -13,17 +15,18 @@ See [Current status](#current-status) before you invest time in this.
 
 Six stages in a loop:
 
-1. Capture microphone audio, cut into utterances by a voice activity detector.
-2. Transcribe with **Whisper.cpp**.
+1. Capture microphone audio, segmented into utterances by a voice activity
+   detector and a semantic endpointer.
+2. Transcribe with **Whisper.cpp**, streaming, while the user is still talking.
 3. Generate a reply with **Llama 3.1 8B Instruct** via **llama.cpp**.
 4. Synthesise speech with **XTTS-v2**, using a cloned voice.
 5. Extract visemes — mouth shapes — from the synthesised audio.
-6. Stream those visemes to a browser page that applies them as morph-target
-   weights on a GLB avatar.
+6. Stream those to a browser page that applies them as morph-target weights on a
+   GLB avatar.
 
-The stages are streamed and overlapped: the LLM's first sentence goes to TTS
-while it is still writing the second, so the avatar starts speaking before the
-reply is finished.
+The stages are streamed and overlapped: the LLM's first clause goes to TTS while
+it is still writing the second, so the avatar starts speaking before the reply
+is finished.
 
 ## Why Tanglish
 
@@ -36,17 +39,31 @@ unnatural to someone who talks like that.
 This turns out to be hard, and the difficulty is not evenly spread:
 
 - **Whisper** has no code-mixed training data. It returns the same utterance as
-  Tamil script one time and romanised text the next, and occasionally decides to
-  translate. Normalising that is unsolved here — see `normalise_tanglish` in
-  [`thozhan/stt.py`](thozhan/stt.py).
+  Tamil script one time and romanised the next, and occasionally translates.
 - **Llama 3.1** has some Tamil in its pretraining mix, but not much. It drifts
-  back to English after a few turns. Prompting may not be enough; a fine-tune is
-  on the roadmap.
+  back to English after a few turns.
 - **XTTS-v2** takes one language code per call and applies one phonemiser to the
-  whole string. There is no Tanglish setting. Three approaches are sketched in
-  [`thozhan/tts.py`](thozhan/tts.py); none has been tried.
+  whole string. There is no Tanglish setting.
 
-These are the actual open problems. The plumbing around them is the easy part.
+Three answers are implemented, and one is not:
+
+- [`thozhan/phonemes.py`](thozhan/phonemes.py) removes the XTTS problem by
+  phonemising Tamil and English separately into one shared IPA inventory, so
+  there is no language left to declare. Includes Tamil's positional voicing —
+  the plosive series க ச ட த ப has four surface realisations depending on
+  context, and getting that wrong is most of what makes Indian TTS sound flat.
+- [`thozhan/codemix.py`](thozhan/codemix.py) makes mixing measurable and
+  controllable: per-token language identification for romanised Tamil, the
+  Gambäck & Das Code-Mixing Index, and a controller that steers generation
+  towards a target ratio.
+- [`thozhan/metrics.py`](thozhan/metrics.py) scores transcription with a
+  script-blind phoneme error rate, because WER counts "நான் போறேன்" versus
+  "naan poren" as near-total failure when both are correct.
+- **The corpus does not exist.** No public Tanglish speech dataset exists, so
+  every decision above is currently a guess. The tooling to build one is in
+  [`scripts/collect_data.py`](scripts/collect_data.py) and
+  [`bench/datasets.py`](bench/datasets.py). This is the highest-value missing
+  piece in the project.
 
 ## Why offline
 
@@ -69,43 +86,54 @@ The cost is that you need a GPU and about 8 GB of disk for weights.
    ┌──────────┐
    │   mic    │  16 kHz mono, 30 ms frames
    └────┬─────┘
-        │  webrtcvad segments utterances (700 ms trailing silence)
+        │  webrtcvad frames  ──►  turn_detect.py
+        │                         semantic endpointing: decides the turn is over
+        │                         from what was said, not from a fixed timer
         ▼
    ┌─────────────────────┐
    │  STT                │  Whisper.cpp, large-v3, language hint "ta"
-   │  thozhan/stt.py     │  → Transcript(text, script, confidence)
+   │  stt.py             │  streaming.py runs it continuously during speech and
+   │  streaming.py       │  commits words only once two decodes agree
    └────┬────────────────┘
-        │
+        │  Transcript(text, script, confidence)
         ▼
    ┌─────────────────────┐
    │  LLM                │  Llama 3.1 8B Instruct, Q4_K_M, llama.cpp
-   │  thozhan/llm.py     │  → streamed tokens
+   │  llm.py             │  memory.py injects recalled facts into the prompt
+   │  codemix.py         │  codemix.py steers the Tamil/English ratio
    └────┬────────────────┘
-        │  sentence_chunks() regroups tokens into speakable units
+        │  streamed tokens
+        │  clause_chunks() regroups them into speakable units
         │  ── this seam is what lets synthesis start early ──
         ▼
    ┌─────────────────────┐
    │  TTS                │  XTTS-v2, voice cloned from a 10 s reference
-   │  thozhan/tts.py     │  → streamed AudioClip chunks @ 24 kHz
+   │  tts.py             │  phonemes.py phonemises Tamil and English into one
+   │  phonemes.py        │  shared inventory, so no language code is needed
    └────┬────────────────┘
-        │
+        │  streamed AudioClip chunks @ 24 kHz
         ├──────────────────────────┐
         ▼                          ▼
    ┌─────────────────────┐   ┌──────────┐
    │  Visemes            │   │ speaker  │
-   │  thozhan/visemes.py │   └──────────┘
-   │  → VisemeFrame[]    │
-   └────┬────────────────┘
+   │  visemes.py         │   └────┬─────┘
+   │  blendshapes.py     │        │
+   │  → 15 visemes or    │        │ aec.py watches for the user interrupting
+   │    52 ARKit shapes  │        │ and cancels the reply mid-sentence
+   └────┬────────────────┘        │
         │  websocket, JSON, batched per audio chunk
         ▼
    ┌─────────────────────────────────────┐
    │  Browser — web/index.html           │
    │  three.js + GLB, morph targets      │
    │  playback clocked off AudioContext  │
+   │  plus blinks, saccades, breathing   │
    └─────────────────────────────────────┘
 
-   thozhan/pipeline.py wires all of the above and times every hop.
-   thozhan/config.py   reads .env and validates it at startup.
+   pipeline.py   wires all of the above and times every hop
+   config.py     reads .env and validates it at startup
+   residency.py  decides what fits in VRAM before anything is loaded
+   metrics.py    scores transcription, latency, endpointing, lip sync
 ```
 
 ### Latency is the metric
@@ -116,54 +144,82 @@ your sentence and the avatar starting to speak. Everything after that overlaps
 with playback.
 
 `pipeline.py` records per-stage timings for every turn and writes them to
-`logs/latency.jsonl`. The budget being aimed at on an RTX 4070:
+`logs/latency.jsonl`.
 
-| Stage | Target |
-|---|---|
-| VAD trailing silence | ~700 ms (fixed cost, tunable) |
-| Whisper large-v3, 3 s utterance | ~300 ms |
-| Llama time-to-first-token | ~150 ms |
-| First sentence generated | ~400 ms |
-| XTTS-v2 first audio chunk | ~400 ms |
-| Visemes for first chunk | ~50 ms |
-| **Time to first audio** | **~2000 ms** |
+| Stage | Naive | With what is implemented |
+|---|---|---|
+| End-of-turn detection | ~700 ms fixed VAD tail | ~150-300 ms, semantic |
+| Whisper large-v3, 3 s utterance | ~300 ms | ~50 ms, streamed during speech |
+| Llama time-to-first-token | ~150 ms | ~150 ms |
+| First speakable chunk generated | ~400 ms sentence | ~200 ms clause |
+| XTTS-v2 first audio chunk | ~400 ms | ~400 ms |
+| Visemes for first chunk | ~50 ms | ~50 ms |
+| **Time to first audio** | **~2000 ms** | **~1000 ms** |
 
-**None of these have been measured.** They are targets taken from published
-benchmarks of the individual components, and the whole point of the latency
-instrumentation is to find out how wrong they are.
+**None of these have been measured.** The left column is taken from published
+benchmarks of the individual components; the right column is what the
+architecture should manage once the model backends exist. Finding out how wrong
+both are is what [`bench/harness.py`](bench/harness.py) is for — it enforces
+declared budgets and exits non-zero when one is exceeded.
 
 ## Current status
 
-Scaffold. The structure, contracts and orchestration are written; the model
-calls are not.
+Scaffold. Structure, algorithms, orchestration and instrumentation are written
+and tested. Every model call is stubbed.
 
-| Component | State |
+### Implemented and tested
+
+| Component | File |
 |---|---|
-| Config, `.env` loading, validation | Implemented, tested |
-| Pipeline orchestration and async wiring | Implemented, tested against fakes |
-| Latency instrumentation | Implemented, tested |
-| Sentence chunking (LLM → TTS seam) | Implemented, tested |
-| Viseme data model and wire format | Implemented, tested |
-| Script detection, phoneme→viseme map | Implemented, tested |
-| Browser avatar page | Written, unverified — no server to talk to yet |
-| Microphone capture and VAD | **Stub** — raises `NotImplementedError` |
-| Whisper.cpp transcription | **Stub** |
-| Tanglish normalisation | **Stub**, and unsolved |
-| llama.cpp generation | **Stub** |
-| XTTS-v2 synthesis | **Stub** |
-| Tanglish text preparation for TTS | **Stub**, and unsolved |
-| Viseme extraction (both backends) | **Stub** |
-| Websocket server | **Stub** |
+| Config, `.env` loading, cross-field validation | `config.py` |
+| Pipeline orchestration, async wiring, barge-in task cancellation | `pipeline.py` |
+| Latency instrumentation and percentiles | `pipeline.py` |
+| LocalAgreement-2 streaming policy and buffer management | `streaming.py` |
+| Semantic endpointing, Tanglish-aware | `turn_detect.py` |
+| Sentence and clause chunking | `llm.py` |
+| Language tagging, CMI, switch-point fraction, bias controller | `codemix.py` |
+| Tamil G2P with positional voicing; unified Tamil+English inventory | `phonemes.py` |
+| WER, CER, script-blind phoneme error rate, latency, lip-sync metrics | `metrics.py` |
+| ARKit blendshapes, dominance coarticulation, mel features | `blendshapes.py` |
+| Episodic and semantic memory, hashing embedder, vector search | `memory.py` |
+| Tool registry, schema generation, risk gating | `tools.py` |
+| VRAM budgeting, residency planning, GPU probing | `residency.py` |
+| Barge-in detection and conversation state machine | `aec.py` |
+| Viseme data model and wire format | `visemes.py` |
+| Corpus manifest, validation, speaker-disjoint splits | `bench/datasets.py` |
+| Benchmark harness with budgets and baseline comparison | `bench/harness.py` |
+| Browser avatar: morph targets, audio clock, procedural life | `web/main.js` |
+
+### Stubbed
+
+| Component | File |
+|---|---|
+| Microphone capture and VAD | `stt.py` |
+| Whisper.cpp transcription | `stt.py`, `streaming.py` |
+| llama.cpp generation, speculative prefill | `llm.py` |
+| XTTS-v2 synthesis and playback | `tts.py` |
+| Viseme extraction, both backends | `visemes.py` |
+| Websocket server | `visemes.py` |
+| Neural blendshape inference | `blendshapes.py` |
+| Echo cancellation | `aec.py` |
+| Fact extraction, tool implementations | `memory.py`, `tools.py` |
+| CUDA auto-detection | `config.py` |
+
+### Does not exist
+
+- **The Tanglish speech corpus.** Tooling is written; the recordings are not.
+- **Every trained checkpoint** — the Whisper LoRA, the LLM LoRA, the turn
+  detector, the blendshape model. Training scripts are in `scripts/`; none has
+  been run.
 
 Stubs raise `NotImplementedError` rather than returning plausible-looking
 values. Running `python -m thozhan.pipeline` today gets as far as building the
-stage objects and then stops on the first stub it hits — `resolved_device()`
-without a `.env`, or path validation with one. That is the intended behaviour
-for a scaffold: a stage that fakes its output makes the whole system look like
-it works.
+stage objects and then stops on the first stub it hits. That is the intended
+behaviour for a scaffold: a stage that fakes its output makes the whole system
+look like it works.
 
-Every stub carries `TODO` comments describing the specific approach intended,
-including the parts that are still open questions.
+Every stub carries `TODO` comments describing the intended approach, including
+the parts that are still open questions.
 
 ## Setup
 
@@ -202,6 +258,15 @@ CMAKE_ARGS="-DGGML_CUDA=on" pip install pywhispercpp --no-cache-dir
 XTTS on the GPU; on CPU it runs well below real time and is not usable
 interactively.
 
+### Check the VRAM budget first
+
+```bash
+python -c "from thozhan.residency import plan_for_this_machine; print(plan_for_this_machine().summary())"
+```
+
+This is worth doing before downloading 8 GB of weights. On an 8 GB card the
+default stack does not fit, and the planner says so along with what to change.
+
 ### Models
 
 ```bash
@@ -226,7 +291,8 @@ Two licences to be aware of before you build on this:
 cp .env.example .env
 ```
 
-Then edit the model paths. `.env.example` documents every variable.
+Then edit the model paths. `.env.example` documents every variable, including
+the streaming, endpointing, code-mix, memory, tools and barge-in settings.
 
 Verify:
 
@@ -236,11 +302,12 @@ python -c "from thozhan.config import Config; Config.from_env().validate_paths()
 
 ### Avatar
 
-Put a GLB with Oculus-style `viseme_*` morph targets at `web/assets/avatar.glb`
-— a [Ready Player Me](https://readyplayer.me) export with "Oculus Visemes"
-enabled works. See [`web/assets/README.md`](web/assets/README.md). Without one,
-the page falls back to a grey sphere with a box for a jaw, which is enough to
-verify the viseme path but is not an avatar.
+Put a GLB with Oculus-style `viseme_*` or ARKit blendshape morph targets at
+`web/assets/avatar.glb` — a [Ready Player Me](https://readyplayer.me) export
+with "Oculus Visemes" enabled has both. See
+[`web/assets/README.md`](web/assets/README.md). Without one, the page falls back
+to a grey sphere with a box for a jaw, which verifies the viseme path but is not
+an avatar.
 
 Serve `web/` over HTTP — `file://` will not work, the GLB loader needs a real
 origin:
@@ -263,103 +330,120 @@ This currently raises `NotImplementedError` at the first stage it reaches.
 pytest
 ```
 
-The tests cover the implemented parts for real and mark the stubs as `xfail`.
-The pipeline tests run the full orchestration against fake stages, so they pass
-on a machine with no GPU and no weights.
+477 tests, covering everything implemented. The pipeline tests run the full
+orchestration against fake stages, so they pass on a machine with no GPU and no
+weights. Stubs are asserted to raise rather than to return anything.
+
+### Benchmarks
+
+```bash
+python -m bench.harness --manifest data/tanglish/test.jsonl --name baseline --endpointing-only
+```
+
+`--endpointing-only` needs no models and produces real numbers today, given a
+manifest. Everything else waits on the model backends.
 
 ## Hardware
 
 **Development target** — Lenovo LOQ, RTX 4070 Laptop (8 GB VRAM), 16 GB RAM.
 
-VRAM is the binding constraint. Rough budget with everything resident:
+VRAM is the binding constraint. `thozhan/residency.py` does this arithmetic
+properly, including activation memory, which back-of-envelope budgets routinely
+forget:
 
 | | VRAM |
 |---|---|
-| Llama 3.1 8B Q4_K_M @ 8k ctx | ~5.5 GB |
-| Whisper large-v3 | ~2.5 GB |
-| XTTS-v2 | ~2 GB |
-| **Total** | **~10 GB** |
+| Llama 3.1 8B Q4_K_M @ 8k ctx, with KV cache | ~5.9 GB |
+| Whisper large-v3, with activations | ~2.5 GB |
+| XTTS-v2, with activations | ~2.2 GB |
+| **Total** | **~10.6 GB** |
 
-That does not fit in 8 GB. Options, in order of preference: drop Whisper to
-`medium` (~1.5 GB), reduce `LLAMA_N_CTX`, or load Whisper on the CPU — a 3 s
-utterance decodes in about a second on eight cores, which is survivable if the
-GPU is the bottleneck elsewhere. Some 4070 Laptop configurations ship 12 GB, in
-which case everything fits.
+That does not fit in 8 GB, and it does not fit after moving Whisper to the CPU
+either. The planner will tell you a plan "fits" while having pushed the LLM off
+the GPU — check `plan.viable`, not `plan.fits`, because a 15× slower LLM is not
+an assistant. `suggest_alternatives()` lists the real options: smaller Whisper,
+lower `LLAMA_N_CTX`, or a harsher quant, with the quality cost of each noted.
 
-**Stretch goal** — run a quantised build on cheap hardware. Not attempted. A
-plausible target is Whisper `small` + Llama 3.1 8B at Q3_K_M or a 3B model +
-XTTS on CPU, on something like an Orange Pi 5 or a used desktop with a 3060.
-Expect several seconds to first audio and materially worse Tamil. Whether that
-is still useful is an open question, not a claim.
+Some 4070 Laptop configurations ship 12 GB, in which case everything fits.
+
+**Stretch goal** — run a quantised build on cheap hardware. Not attempted. See
+[ROADMAP.md](ROADMAP.md) phase 8.
 
 ## Roadmap
 
-Ordered by what unblocks the most.
+See [ROADMAP.md](ROADMAP.md) for the full sequencing, with the prerequisites and
+open questions for each phase.
 
-**1. Make one turn work end to end.** Mic capture and VAD, Whisper
-transcription, llama.cpp generation, XTTS synthesis, host-side playback. No
-avatar, no visemes. Get a real latency number for the first time.
+The short version:
 
-**2. Get the avatar moving.** Websocket server, `EnergyVisemeExtractor` as the
-crude-but-working first pass, verify the browser path end to end.
-
-**3. Real lip sync.** Pick an aligner. Check first whether XTTS can expose its
-own internal durations — that would be exact and free. Otherwise evaluate
-Montreal Forced Aligner's Tamil model against whisperx.
-
-**4. Attack the Tanglish problems.** Build an evaluation set of real Tanglish
-recordings first; there is no point tuning against intuition. Then:
-transliteration and normalisation for STT output, few-shot or a LoRA to stop
-Llama drifting to English, and a decision on the TTS phonemiser strategy.
-
-**5. Latency.** Profile against the budget above. Likely wins: shrinking the VAD
-tail with a smarter endpointer, a smaller Whisper model if the accuracy cost is
-acceptable, speculative decoding, and starting TTS on the first clause rather
-than the first sentence.
-
-**6. Barge-in.** Let the user interrupt mid-reply. Needs the turn loop
-restructured around a cancellable reply task, plus echo cancellation so the
-assistant does not hear itself.
-
-**7. The cheap-hardware experiment.** Only worth attempting once there is a
-working baseline to compare against.
-
-Not planned: wake word, multi-user, plugins or tool calling, mobile. Those are
-all reasonable things to want and none of them matter until step 1 works.
+0. **One turn, end to end.** Nothing else matters until this works.
+1. The avatar moves — websocket server plus the crude viseme path.
+2. Latency — semantic endpointing, streaming STT, clause chunking. All three
+   implemented, none measured.
+3. **The corpus.** The highest-value missing piece, and the one thing that
+   cannot be shortcut with more code.
+4. Tanglish quality — the fine-tunes and the controllable mixing ratio. Blocked
+   on 3.
+5. Real lip sync. Data problem is easy here; worth doing early.
+6. Barge-in. Blocked on echo cancellation.
+7. Memory and tools.
+8. Cheap hardware.
 
 ## Layout
 
 ```
 thozhan/
-  config.py      environment parsing, validation
-  stt.py         mic capture, VAD, Whisper.cpp, script detection
-  llm.py         conversation state, llama.cpp, sentence chunking
-  tts.py         XTTS-v2, audio output
-  visemes.py     phoneme→viseme mapping, extraction, websocket broadcast
-  pipeline.py    orchestration and latency instrumentation
+  config.py        environment parsing, cross-field validation
+  stt.py           mic capture, VAD, Whisper.cpp, script detection
+  streaming.py     LocalAgreement-2 streaming transcription policy
+  turn_detect.py   semantic endpointing, Tanglish-aware
+  llm.py           conversation state, llama.cpp, sentence/clause chunking
+  codemix.py       language tagging, CMI, code-mix control
+  phonemes.py      Tamil G2P with allophony, unified Tamil+English inventory
+  tts.py           XTTS-v2, audio output
+  visemes.py       viseme model, extraction, websocket broadcast
+  blendshapes.py   ARKit shapes, coarticulation, mel features, neural model
+  memory.py        episodic and semantic memory over SQLite
+  tools.py         local tool registry with risk gating
+  aec.py           echo cancellation, barge-in detection, state machine
+  residency.py     VRAM budgeting and model placement
+  metrics.py       WER, CER, phoneme error rate, latency, lip-sync scoring
+  pipeline.py      orchestration and latency instrumentation
+bench/
+  datasets.py      corpus manifest format, validation, splits
+  harness.py       benchmark runner with budgets and baseline comparison
 web/
-  index.html     avatar page
-  main.js        three.js scene, websocket client, morph-target application
-  assets/        put avatar.glb here (not committed)
+  index.html       avatar page
+  main.js          three.js scene, websocket client, procedural life
+  assets/          put avatar.glb here (not committed)
 scripts/
   download_models.sh
+  collect_data.py            record and annotate the corpus
+  finetune_whisper.py        LoRA, romanised targets
+  finetune_llm.py            LoRA, Tanglish register
+  finetune_blendshapes.py    audio to ARKit blendshapes
 prompts/
   system_tanglish.txt
 tests/
-  conftest.py    fake stages, so the pipeline is testable without models
+  conftest.py      fake stages, so the pipeline is testable without models
 ```
 
 ## Contributing
 
-It is a scaffold; the useful contributions right now are implementations of the
-stubs, in roadmap order. If you have Tanglish speech recordings you can share,
-that is worth more than code — the evaluation set does not exist yet, and
-without it every decision in the Tanglish handling is guesswork.
+The useful contributions right now, in order:
+
+1. **Tanglish speech recordings.** Worth more than any code in this repository.
+   `python scripts/collect_data.py record --speaker <id>` will walk you through
+   it. The corpus does not exist and nothing in phase 4 is possible without it.
+2. Implementations of the phase 0 stubs.
+3. A native-speaker review of `TAMIL_FUNCTION_WORDS` and `TAMIL_SUFFIXES` in
+   `codemix.py`, and of the allophony rules in `phonemes.py`. Both are written
+   from reference grammars and have never been checked by someone who speaks the
+   language natively.
 
 ## Licence
 
-MIT for this code. The models have their own terms — see
-[Models](#models) above.
+MIT for this code. The models have their own terms — see [Models](#models) above.
 
 ---
 

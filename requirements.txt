@@ -36,15 +36,48 @@ llama-cpp-python>=0.3.0
 coqui-tts>=0.24.0
 
 # --- viseme extraction ----------------------------------------------------
-# Forced alignment is undecided. Candidates, none currently required:
+# Forced alignment is undecided. thozhan/blendshapes.py implements a dominance
+# blender that needs no aligner, so these are only for the accurate path:
 #   montreal-forced-aligner  # has a Tamil acoustic model, heavy, conda-only
 #   whisperx                 # lighter, English-centric phoneme models
 # See thozhan/visemes.py.
 
+# Neural endpointing and blendshape models, once trained, load through this.
+# Neither checkpoint exists yet, so it is optional.
+# onnxruntime>=1.17
+
 # --- transliteration ------------------------------------------------------
-# For Tanglish normalisation. Also undecided — see thozhan/stt.py.
+# thozhan/phonemes.py implements Tamil G2P with rules and needs no dependency.
+# These would improve the romanised-Tamil path by transliterating back to Tamil
+# script first — see the TODO in phonemise_token.
 # aksharamukha>=2.1
 # indic-transliteration>=2.3
+
+# English G2P falls back to poor letter-to-sound rules without a dictionary.
+# Either of these fixes that:
+# nltk>=3.8          # provides CMUdict via nltk.corpus.cmudict
+# g2p-en>=2.1        # LSTM G2P, handles out-of-vocabulary words properly
+
+# --- memory ---------------------------------------------------------------
+# thozhan/memory.py uses SQLite from the standard library and a dependency-free
+# hashing embedder. Both of these are optional upgrades:
+# sqlite-vec>=0.1        # moves vector search into SQL
+# sentence-transformers  # semantic rather than lexical retrieval; measure on
+#                        # Tanglish before adopting, it may retrieve worse
+
+# --- echo cancellation ----------------------------------------------------
+# Required for barge-in on open speakers. Without it, keep BARGE_IN_ENABLED=false
+# or use headphones.
+# speexdsp-python>=0.1.2
+
+# --- training (scripts/, not needed at runtime) ---------------------------
+# transformers>=4.44
+# datasets>=2.20
+# accelerate>=0.33
+# peft>=0.12
+# trl>=0.9
+# bitsandbytes>=0.43
+# torch>=2.3
 
 # --- development ----------------------------------------------------------
 pytest>=8.0

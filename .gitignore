@@ -40,8 +40,16 @@ htmlcov/
 
 # Latency logs and scratch output
 logs/
-*.jsonl
 out/
+reports/
+
+# Runtime data: recorded corpus audio, memory database, training shards.
+# Corpus *manifests* are small, text, and worth committing — see the negations.
+data/
+*.db
+*.npy
+!data/**/*.jsonl
+!bench/fixtures/**
 
 # Editors / OS
 .vscode/

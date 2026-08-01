@@ -14,8 +14,11 @@ from thozhan.llm import (
     LlamaCppLLM,
     as_async_iter,
     build_conversation,
+    chunker,
+    clause_chunks,
     load_system_prompt,
     sentence_chunks,
+    split_clauses,
     split_sentences,
 )
 from thozhan.stt import Transcript
@@ -80,6 +83,72 @@ class TestSentenceChunks:
         tokens = ["Naan ", "meeting ", "ku ", "poren. ", "Apram ", "call ", "pannuren."]
         chunks = [c async for c in sentence_chunks(as_async_iter(tokens))]
         assert " ".join(chunks).split() == "".join(tokens).split()
+
+
+class TestSplitClauses:
+    def test_splits_on_commas(self) -> None:
+        chunks = list(
+            split_clauses("Naan innaikku meeting ku poren, apram office ku varen.")
+        )
+        assert len(chunks) == 2
+
+    def test_splits_before_a_conjunction(self) -> None:
+        # LLM output frequently lacks commas where a speaker would pause.
+        chunks = list(
+            split_clauses("Naan innaikku meeting ku poren aana konjam late aagum")
+        )
+        assert len(chunks) == 2
+        assert chunks[1].startswith("aana")
+
+    def test_min_chars_prevents_tiny_fragments(self) -> None:
+        # A two-word fragment sounds worse than the latency it saves.
+        assert list(split_clauses("Sari, ok.", min_chars=24)) == ["Sari, ok."]
+
+    def test_short_fragments_merge_forward(self) -> None:
+        assert list(split_clauses("Sari, naan varen.")) == ["Sari, naan varen."]
+
+    def test_no_boundaries_yields_one_chunk(self) -> None:
+        assert len(list(split_clauses("Naan office ku poitirukken innaikku"))) == 1
+
+    def test_empty_input(self) -> None:
+        assert list(split_clauses("")) == []
+
+
+class TestClauseChunks:
+    @pytest.mark.asyncio
+    async def test_emits_earlier_than_sentence_chunking(self) -> None:
+        # The whole point: first audio starts at the first clause, not the
+        # first full stop.
+        tokens = ["Naan ", "meeting ", "ku ", "poren, ", "apram ", "office ", "ku ", "varen."]
+        clauses = [c async for c in clause_chunks(as_async_iter(tokens))]
+        sentences = [c async for c in sentence_chunks(as_async_iter(tokens))]
+        assert len(clauses) > len(sentences)
+
+    @pytest.mark.asyncio
+    async def test_concatenation_is_lossless(self) -> None:
+        tokens = ["Naan ", "meeting ", "ku ", "poren, ", "apram ", "call ", "pannuren."]
+        chunks = [c async for c in clause_chunks(as_async_iter(tokens))]
+        assert " ".join(chunks).split() == "".join(tokens).split()
+
+    @pytest.mark.asyncio
+    async def test_final_fragment_is_flushed(self) -> None:
+        tokens = ["Naan meeting ku poren, ", "innum ready illa"]
+        chunks = [c async for c in clause_chunks(as_async_iter(tokens))]
+        assert chunks[-1] == "innum ready illa"
+
+    @pytest.mark.asyncio
+    async def test_empty_stream(self) -> None:
+        assert [c async for c in clause_chunks(as_async_iter([]))] == []
+
+
+class TestChunker:
+    def test_selects_by_name(self) -> None:
+        assert chunker("sentence") is sentence_chunks
+        assert chunker("clause") is clause_chunks
+
+    def test_unknown_mode_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="unknown chunk mode"):
+            chunker("paragraph")
 
 
 class TestBuildConversation:
